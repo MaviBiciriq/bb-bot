@@ -366,7 +366,7 @@ private fun BotHomeScreen(
                             title = "Uzun vadeli tahta puanı",
                             description = "Çizgi temizleme, bağlı boş alanlar ve gelecekteki şekillerin yerleşebilirliği hesaba katılır."
                         )
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Divider(color = MaterialTheme.colorScheme.outlineVariant)
                         FeatureRow(
                             icon = {
                                 Icon(
