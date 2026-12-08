@@ -235,8 +235,11 @@ class Bot(
         rounds++
         expectFull = current.pieces.isEmpty()
         status(
-            if (expectFull) "Tepsi tamamlandı • Yeni parçalar bekleniyor\n${info()}"
-            else "Yerleştirilebilir parçalar bitti\n${info()}"
+            when {
+                expectFull -> "Tepsi tamamlandı • Yeni parçalar bekleniyor\n${info()}"
+                current.pieces.size == 3 -> "Yeni tepsi algılandı • Sıradaki tur hazır\n${info()}"
+                else -> "Yerleştirilebilir parçalar bitti\n${info()}"
+            }
         )
     }
 
@@ -257,9 +260,19 @@ class Bot(
             val frame = cap.poll()
             val candidate = if (frame != null) Vision.analyze(frame) else null
 
+            val trayLostOne = candidate != null &&
+                candidate.pieces.size == before.pieces.size - 1
+
+            // Block Blast can refill the tray immediately after its third piece.
+            // Accept a stable 1 -> 3 transition only when the board also changed.
+            val trayRefilled = candidate != null &&
+                before.pieces.size == 1 &&
+                candidate.pieces.size == 3 &&
+                candidate.board != before.board
+
             val consumedOne = candidate != null &&
                 !candidate.banner &&
-                candidate.pieces.size == before.pieces.size - 1
+                (trayLostOne || trayRefilled)
 
             if (consumedOne && candidate != null) {
                 val prev = previous
