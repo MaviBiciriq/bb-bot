@@ -85,13 +85,13 @@ class Bot(
 
                 if (expectFull && screen.pieces.size < 3) {
                     if (fullWait == 0L) fullWait = now()
-                    if (now() - fullWait < 2500) {
-                        Thread.sleep(80)
+                    if (now() - fullWait < 900) {
+                        Thread.sleep(45)
                         continue
                     }
                 }
 
-                Thread.sleep(110)
+                Thread.sleep(55)
                 val secondFrame = cap.poll() ?: continue
                 val secondScreen = Vision.analyze(secondFrame) ?: continue
                 if (!same(screen, secondScreen)) continue
@@ -109,6 +109,9 @@ class Bot(
 
     private fun same(a: Screen, b: Screen): Boolean {
         if (a.board != b.board || a.pieces.size != b.pieces.size) return false
+        if (abs(a.left - b.left) > 2f || abs(a.top - b.top) > 2f ||
+            abs(a.cell - b.cell) > 1.5f || abs(a.cellY - b.cellY) > 1.5f
+        ) return false
         for (i in a.pieces.indices) {
             val p = a.pieces[i]
             val q = b.pieces[i]
@@ -188,16 +191,16 @@ class Bot(
             // target outside the legal area for this piece's bounding box.
             val minTargetX = current.left + piece.cols * 0.5f * current.cell
             val maxTargetX = current.left + (8f - piece.cols * 0.5f) * current.cell
-            val minTargetY = current.top + piece.rows * 0.5f * current.cell
-            val maxTargetY = current.top + (8f - piece.rows * 0.5f) * current.cell
+            val minTargetY = current.top + piece.rows * 0.5f * current.cellY
+            val maxTargetY = current.top + (8f - piece.rows * 0.5f) * current.cellY
 
             val targetX = (
                 current.left + (move.c + piece.cols / 2f) * current.cell +
-                    biasX.coerceIn(-1.5f, 1.5f) * current.cell
+                    biasX.coerceIn(-0.35f, 0.35f) * current.cell
                 ).coerceIn(minTargetX, maxTargetX)
             val targetY = (
                 current.top + (move.r + piece.rows / 2f) * current.cell +
-                    biasY.coerceIn(-1.5f, 1.5f) * current.cell
+                    biasY.coerceIn(-0.35f, 0.35f) * current.cellY
                 ).coerceIn(minTargetY, maxTargetY)
 
             val dragResult = dragTo(tap, current, piece, grabX, grabY, targetX, targetY)
@@ -229,7 +232,7 @@ class Bot(
             // This is the critical correction: use the newly detected board and
             // newly detected remaining pieces for the next iteration.
             current = next
-            Thread.sleep(if (expectedClears > 0) 240L else 140L)
+            Thread.sleep(if (expectedClears > 0) 90L else 60L)
         }
 
         rounds++
@@ -244,11 +247,19 @@ class Bot(
     }
 
     private fun validBoardGeometry(screen: Screen): Boolean {
-        if (!screen.cell.isFinite() || screen.cell <= 0f) return false
+        if (!screen.cell.isFinite() || !screen.cellY.isFinite() ||
+            screen.cell < 2f || screen.cellY < 2f
+        ) return false
+
         val right = screen.left + 8f * screen.cell
-        val bottom = screen.top + 8f * screen.cell
+        val bottom = screen.top + 8f * screen.cellY
+        val aspect = screen.cell / screen.cellY
+
         return screen.left >= 0f && screen.top >= 0f &&
-            right <= cap.aw.toFloat() && bottom <= cap.ah.toFloat()
+            right <= cap.aw.toFloat() && bottom <= cap.ah.toFloat() &&
+            aspect in 0.84f..1.16f &&
+            screen.left + screen.cell * 4f > 0f &&
+            screen.top + screen.cellY * 4f > 0f
     }
 
     private fun readNextScreen(before: Screen, timeoutMs: Long): Screen? {
@@ -260,15 +271,14 @@ class Bot(
             val frame = cap.poll()
             val candidate = if (frame != null) Vision.analyze(frame) else null
 
-            val trayLostOne = candidate != null &&
+            val boardChanged = candidate != null && candidate.board != before.board
+            val trayLostOne = candidate != null && boardChanged &&
                 candidate.pieces.size == before.pieces.size - 1
 
             // Block Blast can refill the tray immediately after its third piece.
-            // Accept a stable 1 -> 3 transition only when the board also changed.
-            val trayRefilled = candidate != null &&
+            val trayRefilled = candidate != null && boardChanged &&
                 before.pieces.size == 1 &&
-                candidate.pieces.size == 3 &&
-                candidate.board != before.board
+                candidate.pieces.size == 3
 
             val consumedOne = candidate != null &&
                 !candidate.banner &&
@@ -278,7 +288,7 @@ class Bot(
                 val prev = previous
                 if (prev != null && same(prev, candidate)) {
                     if (stableSince == 0L) stableSince = now()
-                    if (now() - stableSince >= 180L) return candidate
+                    if (now() - stableSince >= 120L) return candidate
                 } else {
                     previous = candidate
                     stableSince = 0L
@@ -288,7 +298,7 @@ class Bot(
                 stableSince = 0L
             }
 
-            Thread.sleep(90)
+            Thread.sleep(55)
         }
 
         return null
@@ -298,6 +308,11 @@ class Bot(
      * Drag with closed-loop visual correction. The finger destination is always
      * clamped to the detected board interior; the board placement itself has
      * already been checked by Solver.apply().
+     */
+    /**
+     * Closed-loop placement. The touch point is offset from the piece's bounding
+     * box center by the exact grab position for THIS piece. All motion happens
+     * in capture coordinates, then sx/sy are applied once at the gesture boundary.
      */
     private fun dragTo(
         tap: TapService,
@@ -311,20 +326,26 @@ class Bot(
         val firstFrame = cap.poll() ?: return -1
         val baseline = firstFrame.px.copyOf()
         val color = pieceColor(baseline, firstFrame.stride, piece)
-        val cell = screen.cell
 
-        val safeMinX = (screen.left + 0.20f * cell).coerceIn(0f, (cap.aw - 1).toFloat())
-        val safeMaxX = (screen.left + 7.80f * cell).coerceIn(safeMinX, (cap.aw - 1).toFloat())
-        val safeMinY = (screen.top + 0.20f * cell).coerceIn(0f, (cap.ah - 1).toFloat())
-        val safeMaxY = (screen.top + 7.80f * cell).coerceIn(safeMinY, (cap.ah - 1).toFloat())
+        val pieceCenterX = (piece.x0 + piece.x1 + 1f) * 0.5f
+        val pieceCenterY = (piece.y0 + piece.y1 + 1f) * 0.5f
+        val grabOffsetX = grabX - pieceCenterX
+        val grabOffsetY = grabY - pieceCenterY
 
-        var fingerX = (targetX + offX * cell).coerceIn(safeMinX, safeMaxX)
-        var fingerY = (targetY + offY * cell).coerceIn(safeMinY, safeMaxY)
+        // Old calibration values can be stale after an app/game layout change.
+        // They are therefore only a small residual, never a multi-cell shift.
+        val residualX = offX.coerceIn(-0.25f, 0.25f) * screen.cell
+        val residualY = offY.coerceIn(-0.25f, 0.25f) * screen.cellY
 
-        val sourceX = (grabX * cap.sx).coerceIn(0f, (cap.aw * cap.sx - 1f).coerceAtLeast(0f))
-        val sourceY = (grabY * cap.sy).coerceIn(0f, (cap.ah * cap.sy - 1f).coerceAtLeast(0f))
+        val maxX = (cap.aw - 2).toFloat().coerceAtLeast(1f)
+        val maxY = (cap.ah - 2).toFloat().coerceAtLeast(1f)
+        var fingerX = (targetX + grabOffsetX + residualX).coerceIn(1f, maxX)
+        var fingerY = (targetY + grabOffsetY + residualY).coerceIn(1f, maxY)
 
-        if (!tap.holdStart(sourceX, sourceY, fingerX * cap.sx, fingerY * cap.sy, 160)) {
+        val sourceX = grabX.coerceIn(1f, maxX) * cap.sx
+        val sourceY = grabY.coerceIn(1f, maxY) * cap.sy
+
+        if (!tap.holdStart(sourceX, sourceY, fingerX * cap.sx, fingerY * cap.sy, 130)) {
             tap.holdEnd()
             return -1
         }
@@ -333,80 +354,103 @@ class Bot(
         var lastFingerY = fingerY
         var lastPieceX = Float.NaN
         var lastPieceY = Float.NaN
-        var measured = false
         var converged = false
 
-        for (iteration in 0 until 6) {
-            val measurement = measure(screen, baseline, color) ?: break
-            measured = true
-
-            val errorX = targetX - measurement[0]
-            val errorY = targetY - measurement[1]
-
-            if (!lastPieceX.isNaN()) {
-                val deltaFingerX = fingerX - lastFingerX
-                val deltaFingerY = fingerY - lastFingerY
-
-                if (abs(deltaFingerX) > 0.3f * cell) {
-                    val gain = (measurement[0] - lastPieceX) / deltaFingerX
-                    if (gain in 0.3f..4f) gainX = gain
+        try {
+            for (iteration in 0 until 4) {
+                val measurement = measure(screen, baseline, color)
+                if (measurement == null) {
+                    dbg = "Parça hareketi ölçülemedi • Hamle iptal edildi"
+                    return -1
                 }
-                if (abs(deltaFingerY) > 0.3f * cell) {
-                    val gain = (measurement[1] - lastPieceY) / deltaFingerY
-                    if (gain in 0.3f..4f) gainY = gain
+
+                val errorX = targetX - measurement[0]
+                val errorY = targetY - measurement[1]
+
+                if (!lastPieceX.isNaN()) {
+                    val deltaFingerX = fingerX - lastFingerX
+                    val deltaFingerY = fingerY - lastFingerY
+
+                    if (abs(deltaFingerX) > 0.25f * screen.cell) {
+                        val gain = (measurement[0] - lastPieceX) / deltaFingerX
+                        if (gain in 0.55f..1.8f) gainX = gain
+                    }
+                    if (abs(deltaFingerY) > 0.25f * screen.cellY) {
+                        val gain = (measurement[1] - lastPieceY) / deltaFingerY
+                        if (gain in 0.55f..1.8f) gainY = gain
+                    }
+                }
+
+                dbg = "Hedef hizalanıyor • hata %.2f / %.2f".format(errorX, errorY)
+
+                if (abs(errorX) <= 0.22f * screen.cell &&
+                    abs(errorY) <= 0.22f * screen.cellY
+                ) {
+                    converged = true
+                    offX = ((fingerX - (targetX + grabOffsetX)) / screen.cell)
+                        .coerceIn(-0.25f, 0.25f)
+                    offY = ((fingerY - (targetY + grabOffsetY)) / screen.cellY)
+                        .coerceIn(-0.25f, 0.25f)
+                    break
+                }
+
+                if (iteration == 3) break
+
+                lastFingerX = fingerX
+                lastFingerY = fingerY
+                lastPieceX = measurement[0]
+                lastPieceY = measurement[1]
+
+                val correctionX = errorX / gainX.coerceIn(0.65f, 1.35f)
+                val correctionY = errorY / gainY.coerceIn(0.65f, 1.35f)
+                fingerX = (fingerX + correctionX).coerceIn(1f, maxX)
+                fingerY = (fingerY + correctionY).coerceIn(1f, maxY)
+
+                if (!tap.holdMove(fingerX * cap.sx, fingerY * cap.sy, 80)) {
+                    dbg = "Sürükleme hareketi reddedildi • Hamle iptal edildi"
+                    return -1
                 }
             }
-
-            dbg = "Hedef (%.1f, %.1f) • Kazanç (%.2f, %.2f)".format(
-                measurement[0], measurement[1], gainX, gainY
-            )
-
-            if (abs(errorX) < 0.18f * cell && abs(errorY) < 0.18f * cell) {
-                converged = true
-                break
-            }
-
-            lastFingerX = fingerX
-            lastFingerY = fingerY
-            lastPieceX = measurement[0]
-            lastPieceY = measurement[1]
-
-            fingerX = (fingerX + errorX / gainX).coerceIn(safeMinX, safeMaxX)
-            fingerY = (fingerY + errorY / gainY).coerceIn(safeMinY, safeMaxY)
-
-            if (!tap.holdMove(fingerX * cap.sx, fingerY * cap.sy, 120)) break
+        } finally {
+            // Never leave an accessibility gesture held, including early returns.
+            tap.holdEnd()
         }
 
-        if (measured) {
-            offX = ((fingerX - targetX) / cell).coerceIn(-3f, 3f)
-            offY = ((fingerY - targetY) / cell).coerceIn(-3f, 3f)
-        } else {
-            dbg = "Görsel ölçüm alınamadı • Yerleşim ekrandan doğrulanacak"
+        if (!converged) {
+            dbg = "Hedefe hizalanamadı • Parça bırakılmadı"
+            return -1
         }
 
-        tap.holdEnd()
-        return if (!measured) 0 else if (converged) 2 else 1
+        save()
+        return 2
     }
 
     private fun measure(screen: Screen, baseline: IntArray, color: Int): FloatArray? {
         var previous: FloatArray? = null
 
-        repeat(7) {
-            Thread.sleep(65)
-            val frame = cap.poll() ?: return@repeat
-            val current = findPiece(frame, baseline, color, screen)
-            if (current != null) {
-                val prev = previous
-                if (prev != null && abs(current[0] - prev[0]) < 2f &&
-                    abs(current[1] - prev[1]) < 2f
-                ) return current
-                previous = current
-            } else {
-                previous = null
+        // Two consecutive detections are enough; avoid the old 7-frame x 6-loop wait.
+        for (sample in 0 until 3) {
+            val frame = cap.poll()
+            if (frame != null) {
+                val current = findPiece(frame, baseline, color, screen)
+                if (current != null) {
+                    val prev = previous
+                    if (prev != null &&
+                        abs(current[0] - prev[0]) < 3f &&
+                        abs(current[1] - prev[1]) < 3f &&
+                        abs(current[2] - prev[2]) < 5f &&
+                        abs(current[3] - prev[3]) < 5f
+                    ) return current
+                    previous = current
+                } else {
+                    previous = null
+                }
             }
+
+            if (sample < 2) Thread.sleep(28)
         }
 
-        return previous
+        return null
     }
 
     /** Finds the dragged piece only inside the board region, not elsewhere on screen. */
@@ -418,10 +462,10 @@ class Bot(
     ): FloatArray? {
         val width = frame.w
         val stride = frame.stride
-        val xStart = max(0, (screen.left - 0.35f * screen.cell).toInt())
-        val xEnd = min(width - 1, (screen.left + 8.35f * screen.cell).toInt())
-        val yStart = max(0, (screen.top - 0.35f * screen.cell).toInt())
-        val yEnd = min(frame.h - 1, (screen.top + 8.35f * screen.cell).toInt())
+        val xStart = max(0, (screen.left - 0.75f * screen.cell).toInt())
+        val xEnd = min(width - 1, (screen.left + 8.75f * screen.cell).toInt())
+        val yStart = max(0, (screen.top - 0.75f * screen.cellY).toInt())
+        val yEnd = min(frame.h - 1, (screen.top + 8.75f * screen.cellY).toInt())
 
         val columnCounts = IntArray(width)
         val rowCounts = IntArray(frame.h)
@@ -457,7 +501,7 @@ class Bot(
 
         if (maxX <= minX || maxY <= minY) return null
         if (maxX - minX + 1 > 6.5f * screen.cell ||
-            maxY - minY + 1 > 6.5f * screen.cell
+            maxY - minY + 1 > 6.5f * screen.cellY
         ) return null
 
         return floatArrayOf(

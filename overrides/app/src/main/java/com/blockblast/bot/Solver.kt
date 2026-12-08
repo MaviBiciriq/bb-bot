@@ -97,33 +97,46 @@ object Solver {
         return penalty
     }
 
+    /**
+     * Fast future-space estimate. The previous evaluator enumerated every
+     * free polyomino up to five cells for every terminal search state. That
+     * made a three-piece search spend most of its time rechecking the same
+     * thousands of placements. Empty pairs and 2x2/3x3 windows are a cheap,
+     * stable proxy for future placement freedom.
+     */
     private fun futureMobilityScore(board: Long): Double {
-        var score = 0.0
+        val empty = board.inv()
+        var adjacentPairs = 0
+        var openSquares = 0
+        var openTriples = 0
 
-        for (family in futureShapeFamilies) {
-            var legalPlacements = 0
+        for (row in 0..7) {
+            for (col in 0..7) {
+                val bit = 1L shl (row * 8 + col)
+                if ((empty and bit) == 0L) continue
 
-            familyLoop@ for (shape in family.orientations) {
-                for (row in 0..(8 - shape.rows)) {
-                    for (col in 0..(8 - shape.cols)) {
-                        val mask = shape.mask shl (row * 8 + col)
-                        if ((board and mask) == 0L) {
-                            legalPlacements++
-                            if (legalPlacements >= MOBILITY_LIMIT) break@familyLoop
+                if (col < 7 && (empty and (bit shl 1)) != 0L) adjacentPairs++
+                if (row < 7 && (empty and (bit shl 8)) != 0L) adjacentPairs++
+
+                if (row < 7 && col < 7) {
+                    val square = bit or (bit shl 1) or (bit shl 8) or (bit shl 9)
+                    if ((empty and square) == square) openSquares++
+                }
+
+                if (row < 6 && col < 6) {
+                    var triple = true
+                    for (dy in 0..2) {
+                        for (dx in 0..2) {
+                            val cell = 1L shl ((row + dy) * 8 + col + dx)
+                            if ((empty and cell) == 0L) triple = false
                         }
                     }
+                    if (triple) openTriples++
                 }
-            }
-
-            val weight = 2.0 + family.size * 1.8
-            if (legalPlacements == 0) {
-                score -= 30.0 + family.size * 18.0
-            } else {
-                score += legalPlacements * weight
             }
         }
 
-        return score
+        return adjacentPairs * 1.15 + openSquares * 4.5 + openTriples * 8.0
     }
 
     private fun evaluate(board: Long, clearedLines: Int): Double {
