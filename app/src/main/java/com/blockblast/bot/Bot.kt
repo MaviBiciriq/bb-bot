@@ -13,8 +13,12 @@ class Bot(
 ) {
     private var biasX = prefs.getFloat("bx", 0f).coerceIn(-1.5f, 1.5f)
     private var biasY = prefs.getFloat("by", 0f).coerceIn(-1.5f, 1.5f)
-    private var liftX = prefs.getFloat("lx", 0f).coerceIn(-3.5f, 3.5f)
-    private var liftY = prefs.getFloat("ly", 0f).coerceIn(-3.5f, 3.5f)
+    private var gainX = prefs.getFloat("gx2", 1.15f).coerceIn(0.7f, 3.0f)
+    private var gainY = prefs.getFloat("gy2", 1.35f).coerceIn(0.7f, 3.0f)
+    private var liftX = prefs.getFloat("lx2", 0f).coerceIn(-3.5f, 3.5f)
+    private var liftY = prefs.getFloat("ly2", -1.2f).coerceIn(-3.5f, 3.5f)
+    private var hasGainX = prefs.getBoolean("cal2x", false)
+    private var hasGainY = prefs.getBoolean("cal2y", false)
     private var rounds = 0
     private var batchRemaining = 0
     private var partialTrayFrames = 0
@@ -184,7 +188,12 @@ class Bot(
         return point
     }
 
-    /** Moves the finger, measures the visible piece while held, then releases at the target. */
+    /**
+     * Moves the finger using an online-calibrated affine drag model:
+     *   sprite = grip + (finger - grip) * gain + lift * cell
+     * When uncalibrated, starts with a short safe upward probe so accelerated drags
+     * never shoot the piece off-screen before we measure it.
+     */
     private fun dragTo(
         tap: TapService,
         screen: Screen,
@@ -197,9 +206,24 @@ class Bot(
         val before = capture.poll() ?: return false
         val baseline = before.px.copyOf()
         val color = pieceColor(baseline, before.stride, before.w, before.h, piece)
-        // Apply previously learned finger-to-sprite drag lift so we start close to target.
-        val fingerX = (targetX - liftX * screen.cell).coerceIn(0f, (capture.aw - 1).toFloat())
-        val fingerY = (targetY - liftY * screen.cell).coerceIn(0f, (capture.ah - 1).toFloat())
+        val calibrated = hasGainX && hasGainY
+        val margin = 10f
+        val maxW = (capture.aw - 1 - margin).coerceAtLeast(margin)
+        val maxH = (capture.ah - 1 - margin).coerceAtLeast(margin)
+
+        // Start with a short safe upward probe when uncalibrated so the piece stays visible.
+        val rawStartX = if (calibrated) {
+            gripX + (targetX - gripX - liftX * screen.cell) / gainX
+        } else {
+            gripX + ((targetX - gripX) * 0.25f).coerceIn(-screen.cell * 1.4f, screen.cell * 1.4f)
+        }
+        val rawStartY = if (calibrated) {
+            gripY + (targetY - gripY - liftY * screen.cell) / gainY
+        } else {
+            gripY - screen.cell * 1.8f
+        }
+        val fingerX = rawStartX.coerceIn(margin, maxW)
+        val fingerY = rawStartY.coerceIn(margin, maxH)
         if (!tap.holdStart(gripX * capture.sx, gripY * capture.sy, fingerX * capture.sx, fingerY * capture.sy, 220)) {
             tap.holdEnd()
             return false
@@ -208,38 +232,91 @@ class Bot(
         var ok = false
         try {
             var fx = fingerX; var fy = fingerY
-            var errorX = 0f; var errorY = 0f
-            var lastMeasured: FloatArray? = null
-            for (attempt in 0..5) {
+            var prevFx = Float.NaN; var prevFy = Float.NaN
+            var prevSx = Float.NaN; var prevSy = Float.NaN
+            var errorX = Float.POSITIVE_INFINITY
+            var errorY = Float.POSITIVE_INFINITY
+            var missedCount = 0
+
+            for (attempt in 0..8) {
                 Thread.sleep(90)
                 val frame = capture.poll() ?: continue
-                val measured = findMovingPiece(frame, baseline, color, screen) ?: continue
-                lastMeasured = measured
-                // measured is already the center of the lifted sprite on screen.
+                val measured = findMovingPiece(frame, baseline, color, screen, wide = missedCount > 0)
+                if (measured == null) {
+                    missedCount++
+                    // If we lost sight of the piece (e.g. overshoot), pull finger gently back toward board center.
+                    if (missedCount >= 2 && attempt < 8) {
+                        val safeX = (fx + (screen.left + 4f * screen.cell - fx) * 0.35f).coerceIn(margin, maxW)
+                        val safeY = (fy + (gripY - screen.cell * 2.0f - fy) * 0.35f).coerceIn(margin, maxH)
+                        fx = safeX; fy = safeY
+                        if (!tap.holdMove(fx * capture.sx, fy * capture.sy, 95)) break
+                    }
+                    continue
+                }
+                missedCount = 0
+
+                // Online secant estimate of the game's drag acceleration/gain.
+                if (!prevFx.isNaN()) {
+                    val dfx = fx - prevFx
+                    val dfy = fy - prevFy
+                    if (abs(dfx) >= screen.cell * 0.32f) {
+                        val mgx = (measured[0] - prevSx) / dfx
+                        if (mgx in 0.7f..3.0f) {
+                            gainX = if (hasGainX) gainX * 0.45f + mgx * 0.55f else mgx
+                            gainX = gainX.coerceIn(0.7f, 3.0f)
+                            hasGainX = true
+                        }
+                    }
+                    if (abs(dfy) >= screen.cell * 0.32f) {
+                        val mgy = (measured[1] - prevSy) / dfy
+                        if (mgy in 0.7f..3.0f) {
+                            gainY = if (hasGainY) gainY * 0.45f + mgy * 0.55f else mgy
+                            gainY = gainY.coerceIn(0.7f, 3.0f)
+                            hasGainY = true
+                        }
+                    }
+                }
+                // Update constant lift offset using current gain estimate.
+                val obsLiftX = ((measured[0] - gripX - (fx - gripX) * gainX) / screen.cell).coerceIn(-3.5f, 3.5f)
+                val obsLiftY = ((measured[1] - gripY - (fy - gripY) * gainY) / screen.cell).coerceIn(-3.5f, 3.5f)
+                liftX = (liftX * 0.5f + obsLiftX * 0.5f).coerceIn(-3.5f, 3.5f)
+                liftY = (liftY * 0.5f + obsLiftY * 0.5f).coerceIn(-3.5f, 3.5f)
+
+                prevFx = fx; prevFy = fy
+                prevSx = measured[0]; prevSy = measured[1]
+
                 errorX = targetX - measured[0]
                 errorY = targetY - measured[1]
-                if (abs(errorX) < screen.cell * 0.22f && abs(errorY) < screen.cell * 0.22f) {
+                if (abs(errorX) < screen.cell * 0.28f && abs(errorY) < screen.cell * 0.28f) {
                     ok = true
                     break
                 }
-                if (attempt == 5) break
-                fx = (fx + errorX * 0.85f).coerceIn(0f, (capture.aw - 1).toFloat())
-                fy = (fy + errorY * 0.85f).coerceIn(0f, (capture.ah - 1).toFloat())
-                if (!tap.holdMove(fx * capture.sx, fy * capture.sy, 90)) break
+                if (attempt == 8) {
+                    // Within half a cell the game's board snap will lock into the target square.
+                    if (abs(errorX) < screen.cell * 0.48f && abs(errorY) < screen.cell * 0.48f) {
+                        ok = true
+                    }
+                    break
+                }
+
+                // Move finger inversely proportional to measured gain, with safe step clamping.
+                val maxStep = if (hasGainX && hasGainY) screen.cell * 5.0f else screen.cell * 2.4f
+                val stepX = ((errorX / gainX) * 0.85f).coerceIn(-maxStep, maxStep)
+                val stepY = ((errorY / gainY) * 0.85f).coerceIn(-maxStep, maxStep)
+                fx = (fx + stepX).coerceIn(margin, maxW)
+                fy = (fy + stepY).coerceIn(margin, maxH)
+                if (!tap.holdMove(fx * capture.sx, fy * capture.sy, 95)) break
             }
-            // Gently learn the visual lift offset between the finger and the lifted piece
-            // using the fx/fy that produced lastMeasured (before any final micro-correction).
-            if (lastMeasured != null) {
-                val obsLiftX = ((lastMeasured[0] - fx) / screen.cell).coerceIn(-3.5f, 3.5f)
-                val obsLiftY = ((lastMeasured[1] - fy) / screen.cell).coerceIn(-3.5f, 3.5f)
-                liftX = (liftX * 0.5f + obsLiftX * 0.5f).coerceIn(-3.5f, 3.5f)
-                liftY = (liftY * 0.5f + obsLiftY * 0.5f).coerceIn(-3.5f, 3.5f)
-                prefs.edit().putFloat("lx", liftX).putFloat("ly", liftY).apply()
-            }
-            if (ok && (abs(errorX) > 1f || abs(errorY) > 1f)) {
-                fx = (fx + errorX).coerceIn(0f, (capture.aw - 1).toFloat())
-                fy = (fy + errorY).coerceIn(0f, (capture.ah - 1).toFloat())
-                tap.holdMove(fx * capture.sx, fy * capture.sy, 65)
+
+            if (hasGainX || hasGainY || !prevSx.isNaN()) {
+                prefs.edit()
+                    .putFloat("gx2", gainX)
+                    .putFloat("gy2", gainY)
+                    .putFloat("lx2", liftX)
+                    .putFloat("ly2", liftY)
+                    .putBoolean("cal2x", hasGainX)
+                    .putBoolean("cal2y", hasGainY)
+                    .apply()
             }
         } finally {
             tap.holdEnd()
@@ -250,12 +327,18 @@ class Bot(
     private fun lum(c: Int): Int =
         (((c shr 16) and 255) * 3 + ((c shr 8) and 255) * 6 + (c and 255)) / 10
 
-    private fun findMovingPiece(frame: Frame, base: IntArray, color: Int, screen: Screen): FloatArray? {
-        val left = max(0, (screen.left - 2f * screen.cell).toInt())
-        val right = min(frame.w - 1, (screen.left + 10f * screen.cell).toInt())
-        val top = max(0, (screen.top - 3f * screen.cell).toInt())
-        val bottom = min(frame.h - 1, (screen.top + 11f * screen.cell).toInt())
-        val minLum = lum(color) - 45
+    private fun findMovingPiece(
+        frame: Frame,
+        base: IntArray,
+        color: Int,
+        screen: Screen,
+        wide: Boolean = false
+    ): FloatArray? {
+        val left = if (wide) 0 else max(0, (screen.left - 2.5f * screen.cell).toInt())
+        val right = if (wide) frame.w - 1 else min(frame.w - 1, (screen.left + 10.5f * screen.cell).toInt())
+        val top = if (wide) 0 else max(0, (screen.top - 3.5f * screen.cell).toInt())
+        val bottom = if (wide) frame.h - 1 else min(frame.h - 1, (screen.top + 12.5f * screen.cell).toInt())
+        val minLum = lum(color) - 48
         val columns = IntArray(frame.w)
         val rows = IntArray(frame.h)
         var count = 0
@@ -266,25 +349,43 @@ class Bot(
             while (x <= right) {
                 val idx = rowOff + x
                 val p = frame.px[idx]
-                if (Vision.l1(p, color) < 68 && Vision.l1(p, base[idx]) > 48 && lum(p) >= minLum) {
+                if (Vision.l1(p, color) < 72 && Vision.l1(p, base[idx]) > 46 && lum(p) >= minLum) {
                     columns[x]++; rows[y]++; count++
                 }
                 x += 2
             }
             y += 2
         }
-        if (count < 24) return null
-        var x0 = -1; var x1 = -1
-        for (x in left..right) {
-            if (columns[x] >= 2) { if (x0 < 0) x0 = x; x1 = x }
+        if (count < 20) return null
+        val xBand = strongestBand(columns, left, right, max(6, (screen.cell * 0.45f).toInt())) ?: return null
+        val yBand = strongestBand(rows, top, bottom, max(6, (screen.cell * 0.45f).toInt())) ?: return null
+        if (xBand[1] - xBand[0] > screen.cell * 6.5f || yBand[1] - yBand[0] > screen.cell * 6.5f) return null
+        return floatArrayOf((xBand[0] + xBand[1]) / 2f, (yBand[0] + yBand[1]) / 2f)
+    }
+
+    /** Return [start, end] of the highest-mass contiguous active band, ignoring isolated sparkle/shadow noise. */
+    private fun strongestBand(hist: IntArray, from: Int, to: Int, maxGap: Int): IntArray? {
+        var bestSum = 0
+        var best0 = -1
+        var best1 = -1
+        var curSum = 0
+        var cur0 = -1
+        var last = -1
+        for (i in from..to) {
+            if (hist[i] >= 2) {
+                if (cur0 < 0) {
+                    cur0 = i; curSum = hist[i]
+                } else if (i - last > maxGap) {
+                    if (curSum > bestSum) { bestSum = curSum; best0 = cur0; best1 = last }
+                    cur0 = i; curSum = hist[i]
+                } else {
+                    curSum += hist[i]
+                }
+                last = i
+            }
         }
-        var y0 = -1; var y1 = -1
-        for (ry in top..bottom) {
-            if (rows[ry] >= 2) { if (y0 < 0) y0 = ry; y1 = ry }
-        }
-        if (x0 < 0 || y0 < 0) return null
-        if (x1 - x0 > screen.cell * 6.5f || y1 - y0 > screen.cell * 6.5f) return null
-        return floatArrayOf((x0 + x1) / 2f, (y0 + y1) / 2f)
+        if (cur0 >= 0 && curSum > bestSum) { bestSum = curSum; best0 = cur0; best1 = last }
+        return if (best0 >= 0) intArrayOf(best0, best1) else null
     }
 
     private fun pieceColor(px: IntArray, stride: Int, w: Int, h: Int, piece: Piece): Int {

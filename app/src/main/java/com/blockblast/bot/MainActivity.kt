@@ -23,11 +23,14 @@ class MainActivity : Activity() {
             val p = getSharedPreferences("bot", MODE_PRIVATE)
             val bx = p.getFloat("bx", 0f)
             val by = p.getFloat("by", 0f)
-            val lx = p.getFloat("lx", 0f)
-            val ly = p.getFloat("ly", 0f)
+            val gx = p.getFloat("gx2", 1.15f)
+            val gy = p.getFloat("gy2", 1.35f)
+            val lx = p.getFloat("lx2", 0f)
+            val ly = p.getFloat("ly2", -1.2f)
+            val cal = p.getBoolean("cal2x", false) && p.getBoolean("cal2y", false)
             tv.text = String.format(
-                "Block Bot v1.1\nErişilebilirlik: %s\nDurum: %s\nKalibrasyon: bx=%.2f by=%.2f | lift=%.2f, %.2f",
-                acc, State.text, bx, by, lx, ly
+                "Block Bot v1.2\nErişilebilirlik: %s\nDurum: %s\nHızlanma (gain): %.2f, %.2f (%s)\nKaldırma (lift): %.2f, %.2f | bx=%.2f by=%.2f",
+                acc, State.text, gx, gy, if (cal) "kalibre" else "bekliyor", lx, ly, bx, by
             )
             h.postDelayed(this, 500)
         }
