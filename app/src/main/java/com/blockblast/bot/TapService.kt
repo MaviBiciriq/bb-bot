@@ -65,7 +65,7 @@ class TapService : AccessibilityService() {
         val s = cur ?: return false
         cur = null
         val path = Path().apply { moveTo(cx, cy); lineTo(cx + 1f, cy) }
-        return send(s.continueStroke(path, 0, 40, false))
+        return send(s.continueStroke(path, 0, 25, false))
     }
 
     private fun send(sd: GestureDescription.StrokeDescription): Boolean {

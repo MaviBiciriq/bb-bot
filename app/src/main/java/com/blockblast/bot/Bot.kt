@@ -61,7 +61,7 @@ class Bot(
                     partialTrayFrames = 0
                     lastPartialCount = 0
                     status("Yeni parçalar bekleniyor")
-                    Thread.sleep(180)
+                    Thread.sleep(80)
                     continue
                 }
                 if (batchRemaining == 0) {
@@ -70,9 +70,9 @@ class Bot(
                             lastPartialCount = screen.pieces.size
                             partialTrayFrames = 1
                         }
-                        if (partialTrayFrames < 6) {
+                        if (partialTrayFrames < 2) {
                             status("Yeni parçalar bekleniyor (${screen.pieces.size}/3)")
-                            Thread.sleep(180)
+                            Thread.sleep(70)
                             continue
                         }
                     }
@@ -82,8 +82,8 @@ class Bot(
                     rounds++
                 }
 
-                // Ignore moving animations and transient pixel noise.
-                Thread.sleep(110)
+                // Short stabilization check against moving animations and transient pixel noise.
+                Thread.sleep(45)
                 val second = capture.poll() ?: continue
                 val stable = Vision.analyze(second) ?: continue
                 if (!same(screen, stable)) continue
@@ -91,7 +91,7 @@ class Bot(
                 val plan = Solver.solve(stable.board, stable.pieces)
                 if (plan.isEmpty()) {
                     status("Geçerli hamle yok · tahta dolmaya yakın")
-                    Thread.sleep(500)
+                    Thread.sleep(350)
                     continue
                 }
                 if (playOne(stable, plan.first(), tap)) {
@@ -102,13 +102,13 @@ class Bot(
                         status("4 hamle doğrulanamadı; bot güvenli biçimde durdu")
                         return
                     }
-                    Thread.sleep(380)
+                    Thread.sleep(160)
                 }
             } catch (_: InterruptedException) {
                 return
             } catch (e: Exception) {
                 status("Bot durakladı: ${e.message ?: "bilinmeyen hata"}")
-                Thread.sleep(500)
+                Thread.sleep(350)
             }
         }
     }
@@ -224,7 +224,8 @@ class Bot(
         }
         val fingerX = rawStartX.coerceIn(margin, maxW)
         val fingerY = rawStartY.coerceIn(margin, maxH)
-        if (!tap.holdStart(gripX * capture.sx, gripY * capture.sy, fingerX * capture.sx, fingerY * capture.sy, 220)) {
+        val startMs = if (calibrated) 130L else 160L
+        if (!tap.holdStart(gripX * capture.sx, gripY * capture.sy, fingerX * capture.sx, fingerY * capture.sy, startMs)) {
             tap.holdEnd()
             return false
         }
@@ -234,22 +235,21 @@ class Bot(
             var fx = fingerX; var fy = fingerY
             var prevFx = Float.NaN; var prevFy = Float.NaN
             var prevSx = Float.NaN; var prevSy = Float.NaN
-            var errorX = Float.POSITIVE_INFINITY
-            var errorY = Float.POSITIVE_INFINITY
             var missedCount = 0
 
-            for (attempt in 0..8) {
-                Thread.sleep(90)
+            val maxAttempts = 5
+            for (attempt in 0..maxAttempts) {
+                Thread.sleep(45)
                 val frame = capture.poll() ?: continue
                 val measured = findMovingPiece(frame, baseline, color, screen, wide = missedCount > 0)
                 if (measured == null) {
                     missedCount++
                     // If we lost sight of the piece (e.g. overshoot), pull finger gently back toward board center.
-                    if (missedCount >= 2 && attempt < 8) {
+                    if (missedCount >= 2 && attempt < maxAttempts) {
                         val safeX = (fx + (screen.left + 4f * screen.cell - fx) * 0.35f).coerceIn(margin, maxW)
                         val safeY = (fy + (gripY - screen.cell * 2.0f - fy) * 0.35f).coerceIn(margin, maxH)
                         fx = safeX; fy = safeY
-                        if (!tap.holdMove(fx * capture.sx, fy * capture.sy, 95)) break
+                        if (!tap.holdMove(fx * capture.sx, fy * capture.sy, 60)) break
                     }
                     continue
                 }
@@ -285,14 +285,14 @@ class Bot(
                 prevFx = fx; prevFy = fy
                 prevSx = measured[0]; prevSy = measured[1]
 
-                errorX = targetX - measured[0]
-                errorY = targetY - measured[1]
-                if (abs(errorX) < screen.cell * 0.28f && abs(errorY) < screen.cell * 0.28f) {
+                val errorX = targetX - measured[0]
+                val errorY = targetY - measured[1]
+                // Drop immediately as soon as the piece is decisively inside the target cell.
+                if (abs(errorX) < screen.cell * 0.40f && abs(errorY) < screen.cell * 0.40f) {
                     ok = true
                     break
                 }
-                if (attempt == 8) {
-                    // Within half a cell the game's board snap will lock into the target square.
+                if (attempt == maxAttempts) {
                     if (abs(errorX) < screen.cell * 0.48f && abs(errorY) < screen.cell * 0.48f) {
                         ok = true
                     }
@@ -301,11 +301,11 @@ class Bot(
 
                 // Move finger inversely proportional to measured gain, with safe step clamping.
                 val maxStep = if (hasGainX && hasGainY) screen.cell * 5.0f else screen.cell * 2.4f
-                val stepX = ((errorX / gainX) * 0.85f).coerceIn(-maxStep, maxStep)
-                val stepY = ((errorY / gainY) * 0.85f).coerceIn(-maxStep, maxStep)
+                val stepX = ((errorX / gainX) * 0.90f).coerceIn(-maxStep, maxStep)
+                val stepY = ((errorY / gainY) * 0.90f).coerceIn(-maxStep, maxStep)
                 fx = (fx + stepX).coerceIn(margin, maxW)
                 fy = (fy + stepY).coerceIn(margin, maxH)
-                if (!tap.holdMove(fx * capture.sx, fy * capture.sy, 95)) break
+                if (!tap.holdMove(fx * capture.sx, fy * capture.sy, 55)) break
             }
 
             if (hasGainX || hasGainY || !prevSx.isNaN()) {
@@ -419,7 +419,7 @@ class Bot(
                 if (previous == screen.board) return screen.board
                 previous = screen.board
             } else previous = null
-            Thread.sleep(90)
+            Thread.sleep(45)
         }
         return null
     }

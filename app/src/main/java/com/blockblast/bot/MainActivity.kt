@@ -29,7 +29,7 @@ class MainActivity : Activity() {
             val ly = p.getFloat("ly2", -1.2f)
             val cal = p.getBoolean("cal2x", false) && p.getBoolean("cal2y", false)
             tv.text = String.format(
-                "Block Bot v1.2\nErişilebilirlik: %s\nDurum: %s\nHızlanma (gain): %.2f, %.2f (%s)\nKaldırma (lift): %.2f, %.2f | bx=%.2f by=%.2f",
+                "Block Bot v1.3\nErişilebilirlik: %s\nDurum: %s\nHızlanma (gain): %.2f, %.2f (%s)\nKaldırma (lift): %.2f, %.2f | bx=%.2f by=%.2f",
                 acc, State.text, gx, gy, if (cal) "kalibre" else "bekliyor", lx, ly, bx, by
             )
             h.postDelayed(this, 500)
