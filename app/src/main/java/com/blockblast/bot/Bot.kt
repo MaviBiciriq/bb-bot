@@ -13,8 +13,12 @@ class Bot(
 ) {
     private var biasX = prefs.getFloat("bx", 0f).coerceIn(-1.5f, 1.5f)
     private var biasY = prefs.getFloat("by", 0f).coerceIn(-1.5f, 1.5f)
+    private var liftX = prefs.getFloat("lx", 0f).coerceIn(-3.5f, 3.5f)
+    private var liftY = prefs.getFloat("ly", 0f).coerceIn(-3.5f, 3.5f)
     private var rounds = 0
     private var batchRemaining = 0
+    private var partialTrayFrames = 0
+    private var lastPartialCount = 0
     private var noBoardFrames = 0
     private var lastRestart = 0L
     private var failedMoves = 0
@@ -50,22 +54,32 @@ class Bot(
 
                 if (screen.pieces.isEmpty()) {
                     batchRemaining = 0
+                    partialTrayFrames = 0
+                    lastPartialCount = 0
                     status("Yeni parçalar bekleniyor")
                     Thread.sleep(180)
                     continue
                 }
                 if (batchRemaining == 0) {
                     if (screen.pieces.size < 3) {
-                        status("Üç yeni parça bekleniyor (${screen.pieces.size}/3)")
-                        Thread.sleep(180)
-                        continue
+                        if (screen.pieces.size == lastPartialCount) partialTrayFrames++ else {
+                            lastPartialCount = screen.pieces.size
+                            partialTrayFrames = 1
+                        }
+                        if (partialTrayFrames < 6) {
+                            status("Yeni parçalar bekleniyor (${screen.pieces.size}/3)")
+                            Thread.sleep(180)
+                            continue
+                        }
                     }
+                    partialTrayFrames = 0
+                    lastPartialCount = 0
                     batchRemaining = screen.pieces.size
                     rounds++
                 }
 
-                // Ignore moving animations and transient OCR-like pixel noise.
-                Thread.sleep(120)
+                // Ignore moving animations and transient pixel noise.
+                Thread.sleep(110)
                 val second = capture.poll() ?: continue
                 val stable = Vision.analyze(second) ?: continue
                 if (!same(screen, stable)) continue
@@ -80,11 +94,11 @@ class Bot(
                     failedMoves = 0
                 } else {
                     failedMoves++
-                    if (failedMoves >= 2) {
-                        status("İki hamle doğrulanamadı; bot güvenli biçimde durdu")
+                    if (failedMoves >= 4) {
+                        status("4 hamle doğrulanamadı; bot güvenli biçimde durdu")
                         return
                     }
-                    Thread.sleep(450)
+                    Thread.sleep(380)
                 }
             } catch (_: InterruptedException) {
                 return
@@ -139,8 +153,12 @@ class Bot(
             return false
         }
         if (actual != expected) {
-            learnSmallOffset(screen.board, piece, move.r, move.c, actual)
-            status("Bırakma doğrulanmadı; sonraki hamle bekletildi")
+            if (actual == screen.board) {
+                status("Parça geri döndü; tekrar denenecek")
+            } else {
+                learnSmallOffset(screen.board, piece, move.r, move.c, actual)
+                status("Bırakma doğrulanmadı; sonraki hamle bekletildi")
+            }
             return false
         }
 
@@ -178,11 +196,10 @@ class Bot(
     ): Boolean {
         val before = capture.poll() ?: return false
         val baseline = before.px.copyOf()
-        val color = pieceColor(baseline, before.stride, piece)
-        val centerX = (piece.x0 + piece.x1 + 1) / 2f
-        val centerY = (piece.y0 + piece.y1 + 1) / 2f
-        val fingerX = (targetX + gripX - centerX).coerceIn(0f, (capture.aw - 1).toFloat())
-        val fingerY = (targetY + gripY - centerY).coerceIn(0f, (capture.ah - 1).toFloat())
+        val color = pieceColor(baseline, before.stride, before.w, before.h, piece)
+        // Apply previously learned finger-to-sprite drag lift so we start close to target.
+        val fingerX = (targetX - liftX * screen.cell).coerceIn(0f, (capture.aw - 1).toFloat())
+        val fingerY = (targetY - liftY * screen.cell).coerceIn(0f, (capture.ah - 1).toFloat())
         if (!tap.holdStart(gripX * capture.sx, gripY * capture.sy, fingerX * capture.sx, fingerY * capture.sy, 220)) {
             tap.holdEnd()
             return false
@@ -192,28 +209,37 @@ class Bot(
         try {
             var fx = fingerX; var fy = fingerY
             var errorX = 0f; var errorY = 0f
-            for (attempt in 0..3) {
-                Thread.sleep(100)
+            var lastMeasured: FloatArray? = null
+            for (attempt in 0..5) {
+                Thread.sleep(90)
                 val frame = capture.poll() ?: continue
                 val measured = findMovingPiece(frame, baseline, color, screen) ?: continue
-                val spriteX = measured[0] - (gripX - centerX)
-                val spriteY = measured[1] - (gripY - centerY)
-                errorX = targetX - spriteX
-                errorY = targetY - spriteY
+                lastMeasured = measured
+                // measured is already the center of the lifted sprite on screen.
+                errorX = targetX - measured[0]
+                errorY = targetY - measured[1]
                 if (abs(errorX) < screen.cell * 0.22f && abs(errorY) < screen.cell * 0.22f) {
                     ok = true
                     break
                 }
-                if (attempt == 3) break
-                fx = (fx + errorX * 0.9f).coerceIn(0f, (capture.aw - 1).toFloat())
-                fy = (fy + errorY * 0.9f).coerceIn(0f, (capture.ah - 1).toFloat())
-                if (!tap.holdMove(fx * capture.sx, fy * capture.sy, 100)) break
+                if (attempt == 5) break
+                fx = (fx + errorX * 0.85f).coerceIn(0f, (capture.aw - 1).toFloat())
+                fy = (fy + errorY * 0.85f).coerceIn(0f, (capture.ah - 1).toFloat())
+                if (!tap.holdMove(fx * capture.sx, fy * capture.sy, 90)) break
             }
-            // A final small correction is allowed only after the sprite was measured.
+            // Gently learn the visual lift offset between the finger and the lifted piece
+            // using the fx/fy that produced lastMeasured (before any final micro-correction).
+            if (lastMeasured != null) {
+                val obsLiftX = ((lastMeasured[0] - fx) / screen.cell).coerceIn(-3.5f, 3.5f)
+                val obsLiftY = ((lastMeasured[1] - fy) / screen.cell).coerceIn(-3.5f, 3.5f)
+                liftX = (liftX * 0.5f + obsLiftX * 0.5f).coerceIn(-3.5f, 3.5f)
+                liftY = (liftY * 0.5f + obsLiftY * 0.5f).coerceIn(-3.5f, 3.5f)
+                prefs.edit().putFloat("lx", liftX).putFloat("ly", liftY).apply()
+            }
             if (ok && (abs(errorX) > 1f || abs(errorY) > 1f)) {
                 fx = (fx + errorX).coerceIn(0f, (capture.aw - 1).toFloat())
                 fy = (fy + errorY).coerceIn(0f, (capture.ah - 1).toFloat())
-                tap.holdMove(fx * capture.sx, fy * capture.sy, 70)
+                tap.holdMove(fx * capture.sx, fy * capture.sy, 65)
             }
         } finally {
             tap.holdEnd()
@@ -221,37 +247,47 @@ class Bot(
         return ok
     }
 
+    private fun lum(c: Int): Int =
+        (((c shr 16) and 255) * 3 + ((c shr 8) and 255) * 6 + (c and 255)) / 10
+
     private fun findMovingPiece(frame: Frame, base: IntArray, color: Int, screen: Screen): FloatArray? {
         val left = max(0, (screen.left - 2f * screen.cell).toInt())
         val right = min(frame.w - 1, (screen.left + 10f * screen.cell).toInt())
         val top = max(0, (screen.top - 3f * screen.cell).toInt())
         val bottom = min(frame.h - 1, (screen.top + 11f * screen.cell).toInt())
+        val minLum = lum(color) - 45
         val columns = IntArray(frame.w)
         val rows = IntArray(frame.h)
         var count = 0
         var y = top
         while (y <= bottom) {
+            val rowOff = y * frame.stride
             var x = left
             while (x <= right) {
-                val idx = y * frame.stride + x
+                val idx = rowOff + x
                 val p = frame.px[idx]
-                if (Vision.l1(p, color) < 78 && Vision.l1(p, base[idx]) > 48) {
+                if (Vision.l1(p, color) < 68 && Vision.l1(p, base[idx]) > 48 && lum(p) >= minLum) {
                     columns[x]++; rows[y]++; count++
                 }
                 x += 2
             }
             y += 2
         }
-        if (count < 28) return null
-        val xs = columns.indices.filter { columns[it] >= 2 }
-        val ys = (top..bottom).filter { rows[it] >= 2 }
-        if (xs.isEmpty() || ys.isEmpty()) return null
-        val x0 = xs.first(); val x1 = xs.last(); val y0 = ys.first(); val y1 = ys.last()
+        if (count < 24) return null
+        var x0 = -1; var x1 = -1
+        for (x in left..right) {
+            if (columns[x] >= 2) { if (x0 < 0) x0 = x; x1 = x }
+        }
+        var y0 = -1; var y1 = -1
+        for (ry in top..bottom) {
+            if (rows[ry] >= 2) { if (y0 < 0) y0 = ry; y1 = ry }
+        }
+        if (x0 < 0 || y0 < 0) return null
         if (x1 - x0 > screen.cell * 6.5f || y1 - y0 > screen.cell * 6.5f) return null
         return floatArrayOf((x0 + x1) / 2f, (y0 + y1) / 2f)
     }
 
-    private fun pieceColor(px: IntArray, stride: Int, piece: Piece): Int {
+    private fun pieceColor(px: IntArray, stride: Int, w: Int, h: Int, piece: Piece): Int {
         var r = 0; var g = 0; var b = 0; var n = 0
         val tileW = (piece.x1 - piece.x0 + 1f) / piece.cols
         val tileH = (piece.y1 - piece.y0 + 1f) / piece.rows
@@ -259,9 +295,13 @@ class Bot(
             if (!piece.cells[row][col]) continue
             val x = (piece.x0 + (col + 0.5f) * tileW).toInt()
             val y = (piece.y0 + (row + 0.5f) * tileH).toInt()
-            for (dy in -2..2) for (dx in -2..2) {
-                val p = px[(y + dy) * stride + x + dx]
-                r += (p shr 16) and 255; g += (p shr 8) and 255; b += p and 255; n++
+            for (dy in -2..2) {
+                val py = (y + dy).coerceIn(0, h - 1)
+                for (dx in -2..2) {
+                    val sx = (x + dx).coerceIn(0, w - 1)
+                    val p = px[py * stride + sx]
+                    r += (p shr 16) and 255; g += (p shr 8) and 255; b += p and 255; n++
+                }
             }
         }
         if (n == 0) return 0

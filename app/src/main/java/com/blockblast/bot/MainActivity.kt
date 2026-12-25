@@ -20,7 +20,15 @@ class MainActivity : Activity() {
     private val tick = object : Runnable {
         override fun run() {
             val acc = if (TapService.instance != null) "AÇIK ✓" else "KAPALI ✗"
-            tv.text = "Erişilebilirlik: $acc\nBot: ${State.text}"
+            val p = getSharedPreferences("bot", MODE_PRIVATE)
+            val bx = p.getFloat("bx", 0f)
+            val by = p.getFloat("by", 0f)
+            val lx = p.getFloat("lx", 0f)
+            val ly = p.getFloat("ly", 0f)
+            tv.text = String.format(
+                "Block Bot v1.1\nErişilebilirlik: %s\nDurum: %s\nKalibrasyon: bx=%.2f by=%.2f | lift=%.2f, %.2f",
+                acc, State.text, bx, by, lx, ly
+            )
             h.postDelayed(this, 500)
         }
     }

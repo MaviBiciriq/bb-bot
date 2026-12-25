@@ -24,17 +24,21 @@ class TapService : AccessibilityService() {
     override fun onInterrupt() {}
 
     fun tap(x: Float, y: Float): Boolean {
-        val path = Path().apply { moveTo(x, y) }
+        val path = Path().apply { moveTo(x.coerceAtLeast(0f), y.coerceAtLeast(0f)) }
         return send(GestureDescription.StrokeDescription(path, 0, 60))
     }
 
     /** Parmağı (x1,y1)'e bas, (x2,y2)'ye sürükle ve BASILI TUT. */
     fun holdStart(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long): Boolean {
-        val path = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
+        val sx = x1.coerceAtLeast(0f)
+        val sy = y1.coerceAtLeast(0f)
+        val ex = x2.coerceAtLeast(0f)
+        val ey = y2.coerceAtLeast(0f)
+        val path = Path().apply { moveTo(sx, sy); lineTo(ex, ey) }
         val sd = GestureDescription.StrokeDescription(path, 0, ms, true)
         cur = sd
-        cx = x2
-        cy = y2
+        cx = ex
+        cy = ey
         val ok = send(sd)
         if (!ok) cur = null
         return ok
@@ -43,12 +47,14 @@ class TapService : AccessibilityService() {
     /** Basılı tutulan parmağı yeni noktaya kaydır (hâlâ basılı). */
     fun holdMove(x: Float, y: Float, ms: Long): Boolean {
         val s = cur ?: return false
-        val ex = if (x == cx && y == cy) x + 0.5f else x
-        val path = Path().apply { moveTo(cx, cy); lineTo(ex, y) }
+        val nx = x.coerceAtLeast(0f)
+        val ny = y.coerceAtLeast(0f)
+        val ex = if (nx == cx && ny == cy) nx + 0.5f else nx
+        val path = Path().apply { moveTo(cx, cy); lineTo(ex, ny) }
         val sd = s.continueStroke(path, 0, ms, true)
         cur = sd
         cx = ex
-        cy = y
+        cy = ny
         val ok = send(sd)
         if (!ok) cur = null
         return ok

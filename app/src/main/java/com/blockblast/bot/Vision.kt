@@ -96,13 +96,42 @@ object Vision {
         var best: IntArray? = null
         var bestScore = Float.NEGATIVE_INFINITY
         for (run in runs) {
-            val side = run[1] - run[0] + 1
-            val left = (f.w - side) / 2
-            if (left < 0 || left + side >= f.w) continue
+            val topY = run[0]
+            val bottomY = run[1]
+            val height = bottomY - topY + 1
+
+            // Measure real horizontal panel bounds from rows inside this vertical run.
+            var leftBound = -1
+            var rightBound = -1
+            val colHits = IntArray(f.w)
+            var sampleRows = 0
+            var sy = topY
+            while (sy <= bottomY) {
+                sampleRows++
+                for (x in 0 until f.w) {
+                    if (l1(f.px[sy * f.stride + x], bg) > 42) colHits[x]++
+                }
+                sy += max(2, height / 24)
+            }
+            val minColHit = max(1, (sampleRows * 0.55f).toInt())
+            for (x in 0 until f.w) {
+                if (colHits[x] >= minColHit) {
+                    if (leftBound < 0) leftBound = x
+                    rightBound = x
+                }
+            }
+            if (leftBound < 0 || rightBound <= leftBound) continue
+            val width = rightBound - leftBound + 1
+            val side = min(width, height)
+            if (side !in minSide..maxSide) continue
+            val left = leftBound + (width - side) / 2
+            val top = topY + (height - side) / 2
+            if (left < 0 || left + side > f.w || top < 0 || top + side > f.h) continue
+
             var vertActive = 0
             var vertTotal = 0
-            var y = run[0]
-            while (y <= run[1]) {
+            var y = top
+            while (y < top + side) {
                 var active = 0
                 for (x in intArrayOf(left + side / 10, left + side / 3, left + side / 2, left + 2 * side / 3, left + 9 * side / 10)) {
                     if (l1(f.px[y * f.stride + x], bg) > 38) active++
@@ -112,12 +141,12 @@ object Vision {
                 y += 4
             }
             val verticalCoverage = if (vertTotal == 0) 0f else vertActive.toFloat() / vertTotal
-            val squarePenalty = abs(side - (run[1] - run[0] + 1)).toFloat() / side
+            val squarePenalty = abs(width - height).toFloat() / max(width, height)
             val centerPenalty = abs((left + side / 2f) - f.w / 2f) / f.w
-            val score = verticalCoverage - squarePenalty - centerPenalty
-            if (verticalCoverage > 0.65f && score > bestScore) {
+            val score = verticalCoverage - squarePenalty * 1.4f - centerPenalty
+            if (verticalCoverage > 0.65f && squarePenalty < 0.28f && score > bestScore) {
                 bestScore = score
-                best = intArrayOf(left, run[0], side)
+                best = intArrayOf(left, top, side)
             }
         }
         return best
@@ -132,59 +161,77 @@ object Vision {
         val side = rect[2].toFloat()
         val cell = side / 8f
 
-        // Classify each board square against the median square color. Sampling the center avoids borders and grid lines.
-        val samples = IntArray(64)
-        for (r in 0..7) for (c in 0..7) {
-            val cx = (left + (c + 0.5f) * cell).toInt()
-            val cy = (top + (r + 0.5f) * cell).toInt()
-            var sum = 0; var n = 0
-            for (dy in -3..3) for (dx in -3..3) {
-                sum += luminance(f.px[(cy + dy) * f.stride + cx + dx]); n++
-            }
-            samples[r * 8 + c] = sum / n
-        }
-        val sorted = samples.copyOf().also { it.sort() }
-        // Empty squares are usually the darker majority; a lower quartile still
-        // gives a useful reference when the board is already more than half full.
-        val emptyLum = sorted[sorted.size / 4]
-        val bits = LongArray(1)
+        // Classify each board square against the darkest reference squares.
+        // Using the lower 12.5% handles boards that are up to ~87% full.
+        val cellLum = IntArray(64)
+        val cellColor = IntArray(64)
+        val cellSat = IntArray(64)
         for (r in 0..7) for (c in 0..7) {
             val idx = r * 8 + c
             val cx = (left + (c + 0.5f) * cell).toInt()
             val cy = (top + (r + 0.5f) * cell).toInt()
-            var bright = 0; var sat = 0
-            for (dy in -2..2) for (dx in -2..2) {
-                val p = f.px[(cy + dy) * f.stride + cx + dx]
-                bright += luminance(p); sat += saturation(p)
+            var lumSum = 0; var rSum = 0; var gSum = 0; var bSum = 0; var satSum = 0; var n = 0
+            for (dy in -2..2) {
+                val py = (cy + dy).coerceIn(0, f.h - 1)
+                for (dx in -2..2) {
+                    val px = (cx + dx).coerceIn(0, f.w - 1)
+                    val p = f.px[py * f.stride + px]
+                    lumSum += luminance(p)
+                    rSum += red(p); gSum += green(p); bSum += blue(p)
+                    satSum += saturation(p)
+                    n++
+                }
             }
-            val l = bright / 25
-            val s = sat / 25
-            if (l > emptyLum + 24 || (l > emptyLum + 9 && s > 45)) bits[0] = bits[0] or (1L shl idx)
+            cellLum[idx] = lumSum / n
+            cellSat[idx] = satSum / n
+            cellColor[idx] = ((rSum / n) shl 16) or ((gSum / n) shl 8) or (bSum / n)
+        }
+        val order = (0..63).sortedBy { cellLum[it] }
+        val refCount = 8
+        var refR = 0; var refG = 0; var refB = 0; var refLum = 0
+        for (i in 0 until refCount) {
+            val id = order[i]
+            refR += red(cellColor[id]); refG += green(cellColor[id]); refB += blue(cellColor[id])
+            refLum += cellLum[id]
+        }
+        val emptyColor = ((refR / refCount) shl 16) or ((refG / refCount) shl 8) or (refB / refCount)
+        val emptyLum = refLum / refCount
+        val bits = LongArray(1)
+        for (idx in 0..63) {
+            val l = cellLum[idx]
+            val s = cellSat[idx]
+            val dist = l1(cellColor[idx], emptyColor)
+            if (l > emptyLum + 24 || (l > emptyLum + 9 && s > 45) || (dist > 62 && s > 34)) {
+                bits[0] = bits[0] or (1L shl idx)
+            }
         }
 
-        val trayTop = (top + side + cell * 0.18f).toInt()
+        val trayTop = (top + side + cell * 0.18f).toInt().coerceIn(0, f.h)
         val trayBottom = min(f.h, (top + side + cell * 5.6f).toInt())
         if (trayBottom - trayTop < cell.toInt()) return Screen(bits[0], left, top, cell, emptyList(), false)
 
-        // Build a color mask against the screen background; merge only nearby active columns into tray pieces.
+        // Build a color mask against the screen background; ignore stray single-pixel noise when grouping.
         val mask = BooleanArray((trayBottom - trayTop) * f.w)
-        val activeCols = BooleanArray(f.w)
+        val colCounts = IntArray(f.w)
+        val bgLum = luminance(bg)
         for (y in trayTop until trayBottom) {
+            val rowOff = (y - trayTop) * f.w
             for (x in 0 until f.w) {
                 val p = f.px[y * f.stride + x]
-                val active = l1(p, bg) > 72 && (luminance(p) > luminance(bg) + 12 || saturation(p) > 38)
+                val active = l1(p, bg) > 68 && (luminance(p) > bgLum + 12 || saturation(p) > 36)
                 if (active) {
-                    mask[(y - trayTop) * f.w + x] = true
-                    activeCols[x] = true
+                    mask[rowOff + x] = true
+                    colCounts[x]++
                 }
             }
         }
 
-        val gapLimit = max(10, (cell * 0.9f).toInt())
+        // Keep the gap limit tighter than a tray slot gap so adjacent wide pieces don't merge.
+        val gapLimit = max(6, (cell * 0.34f).toInt())
         val groups = ArrayList<IntArray>()
         var gx0 = -1; var gx1 = -1
-        for (x in activeCols.indices) {
-            if (activeCols[x]) {
+        for (x in colCounts.indices) {
+            if (colCounts[x] >= 2) {
                 if (gx0 < 0) gx0 = x
                 else if (x - gx1 > gapLimit) {
                     groups.add(intArrayOf(gx0, gx1, 0, 0))
@@ -198,14 +245,15 @@ object Vision {
         for (g in groups) {
             var y0 = trayBottom; var y1 = trayTop - 1
             for (y in trayTop until trayBottom) {
+                val rowOff = (y - trayTop) * f.w
                 var active = false
-                for (x in g[0]..g[1]) if (mask[(y - trayTop) * f.w + x]) { active = true; break }
+                for (x in g[0]..g[1]) if (mask[rowOff + x]) { active = true; break }
                 if (active) { y0 = min(y0, y); y1 = max(y1, y) }
             }
             g[2] = y0; g[3] = y1
         }
 
-        val useful = groups.filter { it[1] - it[0] + 1 >= cell * 0.42f && it[3] - it[2] + 1 >= cell * 0.42f }
+        val useful = groups.filter { it[1] - it[0] + 1 >= cell * 0.36f && it[3] - it[2] + 1 >= cell * 0.36f }
         val banner = useful.any { it[1] - it[0] + 1 > f.w * 0.48f || it[3] - it[2] + 1 > cell * 5.3f }
         if (banner || useful.size !in 1..3) return Screen(bits[0], left, top, cell, emptyList(), banner)
 
@@ -238,10 +286,38 @@ object Vision {
                     n > 0 && active >= n * 0.28f
                 }
             }
-            if (cells.any { row -> row.any { it } }) pieces.add(Piece(g[0], g[1], g[2], g[3], cells))
+            val trimmed = trimPiece(g[0], g[1], g[2], g[3], cells)
+            if (trimmed != null) pieces.add(trimmed)
         }
         pieces.sortBy { it.x0 }
         return Screen(bits[0], left, top, cell, pieces, false)
+    }
+
+    /** Trim empty outer rows/columns so piece dimensions and bounds match the active tiles. */
+    private fun trimPiece(x0: Int, x1: Int, y0: Int, y1: Int, cells: Array<BooleanArray>): Piece? {
+        val rows = cells.size
+        val cols = cells.firstOrNull()?.size ?: return null
+        var rMin = rows; var rMax = -1; var cMin = cols; var cMax = -1
+        for (r in 0 until rows) for (c in 0 until cols) {
+            if (cells[r][c]) {
+                if (r < rMin) rMin = r; if (r > rMax) rMax = r
+                if (c < cMin) cMin = c; if (c > cMax) cMax = c
+            }
+        }
+        if (rMax < rMin || cMax < cMin) return null
+        if (rMin == 0 && rMax == rows - 1 && cMin == 0 && cMax == cols - 1) {
+            return Piece(x0, x1, y0, y1, cells)
+        }
+        val tileW = (x1 - x0 + 1f) / cols
+        val tileH = (y1 - y0 + 1f) / rows
+        val nx0 = (x0 + cMin * tileW).roundToInt()
+        val nx1 = (x0 + (cMax + 1) * tileW - 1f).roundToInt().coerceAtLeast(nx0)
+        val ny0 = (y0 + rMin * tileH).roundToInt()
+        val ny1 = (y0 + (rMax + 1) * tileH - 1f).roundToInt().coerceAtLeast(ny0)
+        val cropped = Array(rMax - rMin + 1) { r ->
+            BooleanArray(cMax - cMin + 1) { c -> cells[r + rMin][c + cMin] }
+        }
+        return Piece(nx0, nx1, ny0, ny1, cropped)
     }
 
     private fun fitCell(groups: List<IntArray>, boardCell: Float): Float {

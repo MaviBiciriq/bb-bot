@@ -36,33 +36,61 @@ object Solver {
 
     private fun shiftedMask(piece: Piece, row: Int, column: Int): Long = piece.base shl (row * 8 + column)
 
-    /** Score rewards clears and open space while strongly penalizing stranded single-cell holes. */
+    private val NOT_A_FILE = 0x0101010101010101L.inv()
+    private val NOT_H_FILE = 0x7F7F7F7F7F7F7F7FL
+    private const val MAX_NODES = 120_000
+
+    /** Score rewards clears, open space, and 3x3 room while penalizing holes and fragmented lines. */
     private fun evaluate(board: Long): Double {
         var score = -java.lang.Long.bitCount(board) * 38.0
+        var transitions = 0
         for (i in 0..7) {
-            val rowCount = java.lang.Long.bitCount(board and rows[i])
-            val colCount = java.lang.Long.bitCount(board and columns[i])
+            val rowMask = rows[i]
+            val colMask = columns[i]
+            val rowBits = ((board and rowMask) ushr (i * 8)).toInt()
+            val rowCount = Integer.bitCount(rowBits)
+            val colCount = java.lang.Long.bitCount(board and colMask)
             score += nearClearValue(rowCount) + nearClearValue(colCount)
-        }
 
-        val empty = board.inv()
-        // Empty cells with no empty orthogonal neighbor are hard to use later.
-        for (r in 0..7) for (c in 0..7) {
-            val bit = 1L shl (r * 8 + c)
-            if ((empty and bit) == 0L) continue
-            var neighbors = 0
-            if (r > 0 && (empty and (bit ushr 8)) != 0L) neighbors++
-            if (r < 7 && (empty and (bit shl 8)) != 0L) neighbors++
-            if (c > 0 && (empty and (bit ushr 1)) != 0L) neighbors++
-            if (c < 7 && (empty and (bit shl 1)) != 0L) neighbors++
-            if (neighbors == 0) score -= 420.0
+            // Horizontal transitions count fragmented gaps in each row.
+            transitions += Integer.bitCount((rowBits xor (rowBits shr 1)) and 0x7F)
         }
+        // Vertical transitions across all columns at once.
+        val vDiff = (board xor (board ushr 8)) and 0x00FFFFFFFFFFFFFFL
+        transitions += java.lang.Long.bitCount(vDiff)
+        score -= transitions * 5.5
+
+        // Pure bitboard check for empty cells with no empty orthogonal neighbor.
+        val empty = board.inv()
+        val hasEmptyNeighbor = (empty shl 8) or (empty ushr 8) or
+            ((empty and NOT_H_FILE) shl 1) or ((empty and NOT_A_FILE) ushr 1)
+        val isolated = empty and hasEmptyNeighbor.inv()
+        score -= java.lang.Long.bitCount(isolated) * 420.0
+
+        // Reward boards that can still accept at least one 3x3 block.
+        var fits3x3 = false
+        var r = 0
+        while (r <= 5 && !fits3x3) {
+            var c = 0
+            while (c <= 5) {
+                val mask3 = 0x0000000000070707L shl (r * 8 + c)
+                if ((board and mask3) == 0L) {
+                    fits3x3 = true
+                    break
+                }
+                c++
+            }
+            r++
+        }
+        if (fits3x3) score += 160.0 else score -= 240.0
+
         return score
     }
 
     private fun nearClearValue(filled: Int): Double = when {
-        filled >= 7 -> 42.0 + (filled - 7) * 24.0
-        filled >= 5 -> (filled - 4) * 5.0
+        filled >= 7 -> 48.0 + (filled - 7) * 24.0
+        filled == 6 -> 16.0
+        filled == 5 -> 5.0
         else -> 0.0
     }
 
@@ -73,13 +101,31 @@ object Solver {
         val bestPath = IntArray(9)
         var bestDepth = 0
         var bestScore = Double.NEGATIVE_INFINITY
+        var nodes = 0
+
+        fun sameShape(a: Piece, b: Piece): Boolean =
+            a.base == b.base && a.rows == b.rows && a.cols == b.cols
 
         fun search(current: Long, used: Int, depth: Int, clearValue: Double) {
+            if (nodes >= MAX_NODES && bestDepth > 0) return
+            nodes++
             var found = false
             for (pieceIndex in tray.indices) {
                 if ((used and (1 shl pieceIndex)) != 0) continue
                 val piece = tray[pieceIndex]
-                for (r in 0..(8 - piece.rows)) for (c in 0..(8 - piece.cols)) {
+                // Skip duplicate shapes already explored at this depth.
+                var dup = false
+                for (prev in 0 until pieceIndex) {
+                    if ((used and (1 shl prev)) == 0 && sameShape(tray[prev], piece)) {
+                        dup = true
+                        break
+                    }
+                }
+                if (dup) continue
+
+                val maxR = 8 - piece.rows
+                val maxC = 8 - piece.cols
+                for (r in 0..maxR) for (c in 0..maxC) {
                     val shape = shiftedMask(piece, r, c)
                     if ((current and shape) != 0L) continue
                     found = true
@@ -87,8 +133,10 @@ object Solver {
                     path[depth * 3] = pieceIndex
                     path[depth * 3 + 1] = r
                     path[depth * 3 + 2] = c
-                    val clearBonus = result.cleared * 540.0 + if (result.cleared >= 2) 260.0 else 0.0
+                    val clearBonus = result.cleared * 540.0 +
+                        if (result.cleared >= 2) (result.cleared - 1) * 280.0 else 0.0
                     search(result.board, used or (1 shl pieceIndex), depth + 1, clearValue + clearBonus)
+                    if (nodes >= MAX_NODES && bestDepth > 0) return
                 }
             }
             if (!found) {
