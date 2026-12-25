@@ -11,8 +11,8 @@ class Bot(
     private val prefs: SharedPreferences,
     private val status: (String) -> Unit
 ) {
-    private var biasX = prefs.getFloat("bx", 0f).coerceIn(-1.5f, 1.5f)
-    private var biasY = prefs.getFloat("by", 0f).coerceIn(-1.5f, 1.5f)
+    private var biasX = prefs.getFloat("bx", 0f).coerceIn(-0.45f, 0.45f)
+    private var biasY = prefs.getFloat("by", 0f).coerceIn(-0.45f, 0.45f)
     private var gainX = prefs.getFloat("gx2", 1.15f).coerceIn(0.7f, 3.0f)
     private var gainY = prefs.getFloat("gy2", 1.35f).coerceIn(0.7f, 3.0f)
     private var liftX = prefs.getFloat("lx2", 0f).coerceIn(-3.5f, 3.5f)
@@ -159,11 +159,13 @@ class Bot(
         if (actual != expected) {
             if (actual == screen.board) {
                 status("Parça geri döndü; tekrar denenecek")
-            } else {
-                learnSmallOffset(screen.board, piece, move.r, move.c, actual)
-                status("Bırakma doğrulanmadı; sonraki hamle bekletildi")
+                return false
             }
-            return false
+            // Board changed (e.g. slight offset or line-clear animation); nudge bias gently and keep playing.
+            learnSmallOffset(screen.board, piece, move.r, move.c, actual)
+            batchRemaining = max(0, batchRemaining - 1)
+            status("✓ Hamle yapıldı (farklı oturdu) · tur $rounds")
+            return true
         }
 
         batchRemaining = max(0, batchRemaining - 1)
@@ -207,7 +209,7 @@ class Bot(
         val baseline = before.px.copyOf()
         val color = pieceColor(baseline, before.stride, before.w, before.h, piece)
         val calibrated = hasGainX && hasGainY
-        val margin = 10f
+        val margin = 18f
         val maxW = (capture.aw - 1 - margin).coerceAtLeast(margin)
         val maxH = (capture.ah - 1 - margin).coerceAtLeast(margin)
 
@@ -424,14 +426,14 @@ class Bot(
         return null
     }
 
-    /** Learn a small persistent correction only when the observed board proves a nearby miss. */
+    /** Nudge bias gently when the observed board proves a nearby miss. */
     private fun learnSmallOffset(board: Long, piece: Piece, row: Int, column: Int, actual: Long) {
         for (dr in -2..2) for (dc in -2..2) {
             if (dr == 0 && dc == 0) continue
             val shifted = Solver.apply(board, piece, row + dr, column + dc)
             if (shifted == actual) {
-                biasY = (biasY - dr).coerceIn(-1.5f, 1.5f)
-                biasX = (biasX - dc).coerceIn(-1.5f, 1.5f)
+                biasY = (biasY - dr * 0.25f).coerceIn(-0.45f, 0.45f)
+                biasX = (biasX - dc * 0.25f).coerceIn(-0.45f, 0.45f)
                 prefs.edit().putFloat("bx", biasX).putFloat("by", biasY).apply()
                 return
             }
